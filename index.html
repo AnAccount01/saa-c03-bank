@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="robots" content="noindex, nofollow">
+<meta name="robots" content="noindex, nofollow">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SAA-C03 Question Bank</title>
 <meta name="claude:search" content="An interactive practice bank of AWS Solutions Architect Associate (SAA-C03) exam questions with answers, short explanations and per-option reasons. Questions can be filtered, sorted by estimated difficulty, and classified by domain, AWS topic, scenario type and custom labels; first-try mistakes are logged and turned into a weakness report. Includes a traps and rules guide grouped by topic. Works like a flashcard quiz and study tracker.">
@@ -358,7 +359,7 @@ if (!localStorage.getItem('saa-seed-merged-v1')) {
   S.ql = Object.assign({}, SEED.ql || {}, S.ql || {});
   try { localStorage.setItem(KEY, JSON.stringify(S)); localStorage.setItem('saa-seed-merged-v1', '1'); } catch (e) {}
 }
-const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} };
+const save = () => cloudQueue();
 
 const topicsOf = n => S.tov[n] || (A[n] && A[n].topics) || [];
 const typesOf = n => (A[n] && A[n].types) || [];
@@ -992,8 +993,10 @@ function renderData() {
   <h3>Restore</h3>
   <textarea id="imptxt" placeholder="Paste a backup here" aria-label="Backup to restore"></textarea>
   <p style="display:flex;flex-wrap:wrap;gap:10px;align-items:center"><button type="button" class="btn" id="imp">Restore pasted backup</button><input type="file" id="impfile" accept=".json,.txt" aria-label="Restore from file"><span class="msg" id="impmsg"></span></p>
+  <h3>Cloud sync</h3><div id="cloudbox"></div>
   <h3>Start over</h3><p><button type="button" class="btn" id="wipe">Clear answer history</button> <span class="hint">Keeps labels; press twice to confirm.</span></p>`;
   $('exptxt').value = JSON.stringify(S);
+  cloudRender();
 }
 $('v-data').addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
@@ -1041,6 +1044,159 @@ function route() {
 }
 window.addEventListener('hashchange', () => { if (skipHash) { skipHash = false; return; } route(); window.scrollTo({top:0}); });
 if (matchMedia('(max-width:900px)').matches) $('fdet').open = false;
+// ---------- cloud sync (GitHub Gist) ----------
+// Progress is kept in a secret gist on the owner's GitHub account. Each device stores a
+// GitHub token (classic, "gist" scope only) in its own localStorage; nothing secret is in the page.
+const CLOUD = { gist: '1b6a73b42c81b9031c529c2e0a20ef15', file: 'saa-progress.json', tokKey: 'saa-c03-cloud-token' };
+let cloudTok = localStorage.getItem(CLOUD.tokKey) || '';
+let cloudState = { st: cloudTok ? 'idle' : 'off', at: 0, err: '' };
+let cloudTimer = null, cloudBusy = false, cloudAgain = false;
+
+(function takeHashToken() {
+  const m = location.hash.match(/^#sync=([A-Za-z0-9_]+)$/);
+  if (!m) return;
+  cloudTok = m[1]; localStorage.setItem(CLOUD.tokKey, cloudTok);
+  history.replaceState(null, '', location.pathname + location.search);
+})();
+
+const cloudPill = document.createElement('a');
+cloudPill.href = '#data'; cloudPill.id = 'cloudpill';
+cloudPill.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:50;font:600 12px/1 Archivo,system-ui,sans-serif;padding:7px 10px;border-radius:14px;text-decoration:none;box-shadow:0 1px 4px rgba(0,0,0,.25)';
+document.body.appendChild(cloudPill);
+
+function cloudShow(st, err) {
+  cloudState.st = st; if (err !== undefined) cloudState.err = err;
+  if (st === 'ok') cloudState.at = Date.now();
+  const t = cloudState.at ? new Date(cloudState.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+  const look = {
+    off: ['Cloud sync off', '#555', '#fff'], idle: ['Cloud: connecting…', '#1f6feb', '#fff'],
+    busy: ['Cloud: saving…', '#1f6feb', '#fff'], pend: ['Cloud: unsaved changes', '#b35c00', '#fff'],
+    ok: ['Cloud: saved ' + t, '#0a6b3d', '#fff'], err: ['Cloud sync error', '#e4002b', '#fff'],
+  }[st];
+  cloudPill.textContent = look[0]; cloudPill.style.background = look[1]; cloudPill.style.color = look[2];
+  cloudPill.title = cloudState.err || 'Progress is saved to your GitHub gist';
+  if (view === 'data' && $('cloudbox')) cloudRender();
+}
+
+async function gh(method, body) {
+  const r = await fetch('https://api.github.com/gists/' + CLOUD.gist, {
+    method, cache: 'no-store',
+    headers: { 'Authorization': 'Bearer ' + cloudTok, 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28',
+               ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (r.status === 401) throw new Error('Token rejected (expired or wrong). Paste a new one below.');
+  if (r.status === 404) throw new Error('Gist not found, or the token lacks the "gist" scope.');
+  if (!r.ok) throw new Error('GitHub replied ' + r.status);
+  return r.json();
+}
+
+async function cloudPull() {
+  const g = await gh('GET');
+  const f = g.files && g.files[CLOUD.file];
+  if (!f) return null;
+  let txt = f.content;
+  if (f.truncated) txt = await (await fetch(f.raw_url, { cache: 'no-store' })).text();
+  try { return JSON.parse(txt); } catch (e) { return null; }
+}
+
+// answer history merges per question; everything else follows the most recently saved device
+function cloudMerge(L, R) {
+  if (!R) return L;
+  const newer = (R._ts || 0) > (L._ts || 0) ? R : L;
+  const out = Object.assign(def(), newer);
+  const pick = (a = {}, b = {}, keepEarly) => {
+    const o = Object.assign({}, a);
+    for (const k in b) if (!o[k] || (keepEarly ? b[k].t < o[k].t : b[k].t > o[k].t)) o[k] = b[k];
+    return o;
+  };
+  out.first = pick(L.first, R.first, true);
+  out.last = pick(L.last, R.last, false);
+  const older = newer === R ? L : R;
+  const seen = new Set();
+  out.exams = [...(newer.exams || []), ...(older.exams || [])].filter(x => { const k = x.t + ':' + x.end; if (seen.has(k)) return false; seen.add(k); return true; }).sort((a, b) => a.t - b.t);
+  out.checks = Object.assign({}, older.checks || {}, newer.checks || {});
+  const ids = new Set((newer.labels || []).map(l => l.id));
+  out.labels = [...(newer.labels || def().labels), ...(older.labels || []).filter(l => !ids.has(l.id))];
+  out._ts = Math.max(L._ts || 0, R._ts || 0);
+  return out;
+}
+
+function cloudApply(M) {
+  const before = JSON.stringify(S);
+  S = M;
+  try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {}
+  if (JSON.stringify(S) !== before && !(S.exam && S.exam.run)) { fillFilters(); refresh(); }
+}
+
+async function cloudSync(push) {
+  if (!cloudTok) { cloudShow('off'); return; }
+  if (cloudBusy) { cloudAgain = cloudAgain || push; return; }
+  cloudBusy = true; cloudShow(push ? 'busy' : 'idle');
+  try {
+    const R = await cloudPull();
+    const M = cloudMerge(S, R);
+    cloudApply(M);
+    const remoteSame = R && JSON.stringify(R) === JSON.stringify(S);
+    if (!remoteSame) await gh('PATCH', { files: { [CLOUD.file]: { content: JSON.stringify(S) } } });
+    cloudShow('ok', '');
+  } catch (e) {
+    cloudShow('err', navigator.onLine ? (e.message || String(e)) : 'Offline: changes are kept on this device and sent when you are back online.');
+  } finally {
+    cloudBusy = false;
+    if (cloudAgain) { cloudAgain = false; cloudSync(true); }
+  }
+}
+
+function cloudQueue() {
+  S._ts = Date.now();
+  try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {}
+  if (!cloudTok) return;
+  cloudShow('pend');
+  clearTimeout(cloudTimer); cloudTimer = setTimeout(() => cloudSync(true), 1500);
+}
+
+function cloudRender() {
+  const box = $('cloudbox'); if (!box) return;
+  const on = !!cloudTok;
+  box.innerHTML = `
+  <p class="hint">Your answers, labels and mock exams are saved to a private GitHub gist, so every device that has your token sees the same progress. The token stays on this device only.</p>
+  <p><b>Status:</b> ${esc(cloudPill.textContent)}${cloudState.err ? ' &mdash; ' + esc(cloudState.err) : ''}</p>
+  ${on ? `<p style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">
+      <button type="button" class="btn" id="cl-now">Sync now</button>
+      <button type="button" class="btn" id="cl-link">Copy setup link for another device</button>
+      <button type="button" class="btn" id="cl-off">Disconnect this device</button><span class="msg" id="cl-msg"></span></p>
+      <p class="hint">The setup link contains your token: open it on your own phone/laptop only, never share it.</p>`
+  : `<p style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">
+      <input type="password" id="cl-tok" placeholder="GitHub token (ghp_…)" autocomplete="off" style="min-width:260px;padding:6px 8px">
+      <button type="button" class="btn" id="cl-save">Connect</button><span class="msg" id="cl-msg"></span></p>
+      <p class="hint">Create one at github.com &rarr; Settings &rarr; Developer settings &rarr; Personal access tokens (classic) &rarr; tick only <b>gist</b>.</p>`}`;
+}
+
+$('v-data').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.id === 'cl-save') {
+    const v = ($('cl-tok').value || '').trim(); if (!v) return;
+    cloudTok = v; localStorage.setItem(CLOUD.tokKey, v); cloudRender(); cloudSync(false);
+  }
+  if (b.id === 'cl-now') cloudSync(true);
+  if (b.id === 'cl-off') { cloudTok = ''; localStorage.removeItem(CLOUD.tokKey); cloudShow('off', ''); cloudRender(); }
+  if (b.id === 'cl-link') {
+    const link = location.origin + location.pathname + '#sync=' + cloudTok;
+    navigator.clipboard.writeText(link).then(() => $('cl-msg').textContent = 'Copied. Open it on your other device.',
+      () => { $('cl-msg').textContent = link; });
+  }
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (!cloudTok) return;
+  if (document.visibilityState === 'hidden' && cloudTimer) { clearTimeout(cloudTimer); cloudTimer = null; cloudSync(true); }
+  if (document.visibilityState === 'visible') cloudSync(false);
+});
+window.addEventListener('online', () => cloudTok && cloudSync(true));
+cloudShow(cloudTok ? 'idle' : 'off');
+if (cloudTok) cloudSync(false);
+
 fillFilters();
 route();
 }
